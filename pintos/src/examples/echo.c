@@ -1,14 +1,35 @@
 #include <stdio.h>
-#include <syscall.h>
+#include <string.h>
+#include <syscall.h>  // EXIT_SUCCESS in Pintos
 
-int
-main (int argc, char **argv)
-{
-  int i;
+// Print one arg, stripping matching quotes.
+static void echo_word(const char *t) {
+    size_t n = strlen(t);
+    int quoted = (n >= 2) &&
+                 ((t[0] == '"'  && t[n - 1] == '"') ||
+                  (t[0] == '\'' && t[n - 1] == '\''));
+    const char *start = quoted ? t + 1 : t;
+    size_t len = quoted ? n - 2 : n;
 
-  for (i = 0; i < argc; i++)
-    printf ("%s ", argv[i]);
-  printf ("\n");
+    // Pintos has printf; use precision to limit characters.
+    printf("%.*s", (int)len, start);
+}
 
-  return EXIT_SUCCESS;
+int main(int argc, char **argv) {
+    int want_newline = 1;
+    int first_arg = 1;
+
+    if (argc > 1 && strcmp(argv[1], "-n") == 0) {
+        want_newline = 0;
+        first_arg = 2;
+    }
+    if (argc <= first_arg) return EXIT_SUCCESS;
+
+    for (int i = first_arg; i < argc; ++i) {
+        if (i > first_arg) putchar(' ');
+        echo_word(argv[i]);
+    }
+    putchar(' ');
+    if (want_newline) putchar('\n');
+    return EXIT_SUCCESS;
 }
