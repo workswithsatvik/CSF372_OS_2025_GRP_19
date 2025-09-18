@@ -32,6 +32,11 @@
 #include "threads/interrupt.h"
 #include "threads/thread.h"
 
+/* Forward declaration of thread priority comparison function */
+static bool priority_greater (const struct list_elem *a,
+                            const struct list_elem *b,
+                            void *aux);
+
 /** Initializes semaphore SEMA to VALUE.  A semaphore is a
    nonnegative integer along with two atomic operators for
    manipulating it:
@@ -68,7 +73,9 @@ sema_down (struct semaphore *sema)
   old_level = intr_disable ();
   while (sema->value == 0) 
     {
-      list_push_back (&sema->waiters, &thread_current ()->elem);
+      /* Insert into waiters list in priority order */
+      list_insert_ordered (&sema->waiters, &thread_current ()->elem,
+                          priority_greater, NULL);
       thread_block ();
     }
   sema->value--;
@@ -114,13 +121,29 @@ sema_up (struct semaphore *sema)
 
   old_level = intr_disable ();
   if (!list_empty (&sema->waiters)) 
+  {
+    /* Unblock the highest priority waiting thread */
+    list_sort(&sema->waiters, priority_greater, NULL);
     thread_unblock (list_entry (list_pop_front (&sema->waiters),
                                 struct thread, elem));
+  }
   sema->value++;
   intr_set_level (old_level);
 }
 
 static void sema_test_helper (void *sema_);
+
+/* Priority comparison function - returns true if thread A's priority is 
+   higher than thread B's priority. Used for ordering semaphore waiters
+   and condition variable waiters. */
+static bool
+priority_greater (const struct list_elem *a, const struct list_elem *b,
+                 void *aux UNUSED)
+{
+  struct thread *ta = list_entry (a, struct thread, elem);
+  struct thread *tb = list_entry (b, struct thread, elem);
+  return ta->priority > tb->priority;
+}
 
 /** Self-test for semaphores that makes control "ping-pong"
    between a pair of threads.  Insert calls to printf() to see
@@ -317,8 +340,12 @@ cond_signal (struct condition *cond, struct lock *lock UNUSED)
   ASSERT (lock_held_by_current_thread (lock));
 
   if (!list_empty (&cond->waiters)) 
+  {
+    /* Sort waiters by priority before selecting one to wake up */
+    list_sort(&cond->waiters, priority_greater, NULL);
     sema_up (&list_entry (list_pop_front (&cond->waiters),
                           struct semaphore_elem, elem)->semaphore);
+  }
 }
 
 /** Wakes up all threads, if any, waiting on COND (protected by
