@@ -32,11 +32,6 @@
 #include "threads/interrupt.h"
 #include "threads/thread.h"
 
-/* Forward declaration of thread priority comparison function */
-static bool priority_greater (const struct list_elem *a,
-                            const struct list_elem *b,
-                            void *aux);
-
 /** Initializes semaphore SEMA to VALUE.  A semaphore is a
    nonnegative integer along with two atomic operators for
    manipulating it:
@@ -73,9 +68,10 @@ sema_down (struct semaphore *sema)
   old_level = intr_disable ();
   while (sema->value == 0) 
     {
-      /* Insert into waiters list in priority order */
-      list_insert_ordered (&sema->waiters, &thread_current ()->elem,
-                          priority_greater, NULL);
+      /* MODIFIED FOR PRIORITY SCHEDULING */
+      /* Add the waiting thread to the waiters list in priority order. */
+      list_insert_ordered (&sema->waiters, &thread_current ()->elem, 
+                           thread_priority_compare, NULL);
       thread_block ();
     }
   sema->value--;
@@ -121,29 +117,13 @@ sema_up (struct semaphore *sema)
 
   old_level = intr_disable ();
   if (!list_empty (&sema->waiters)) 
-  {
-    /* Unblock the highest priority waiting thread */
-    list_sort(&sema->waiters, priority_greater, NULL);
     thread_unblock (list_entry (list_pop_front (&sema->waiters),
                                 struct thread, elem));
-  }
   sema->value++;
   intr_set_level (old_level);
 }
 
 static void sema_test_helper (void *sema_);
-
-/* Priority comparison function - returns true if thread A's priority is 
-   higher than thread B's priority. Used for ordering semaphore waiters
-   and condition variable waiters. */
-static bool
-priority_greater (const struct list_elem *a, const struct list_elem *b,
-                 void *aux UNUSED)
-{
-  struct thread *ta = list_entry (a, struct thread, elem);
-  struct thread *tb = list_entry (b, struct thread, elem);
-  return ta->priority > tb->priority;
-}
 
 /** Self-test for semaphores that makes control "ping-pong"
    between a pair of threads.  Insert calls to printf() to see
@@ -212,15 +192,43 @@ lock_init (struct lock *lock)
    interrupt handler.  This function may be called with
    interrupts disabled, but interrupts will be turned back on if
    we need to sleep. */
+/* MODIFIED lock_acquire() for Priority Donation */
 void
 lock_acquire (struct lock *lock)
 {
+  struct thread *cur = thread_current ();
+  struct thread *holder = lock->holder;
+
   ASSERT (lock != NULL);
   ASSERT (!intr_context ());
   ASSERT (!lock_held_by_current_thread (lock));
 
+  /* If the lock is held by another thread, donate priority. */
+  if (lock->holder != NULL)
+    {
+      cur->waiting_on_lock = lock;
+      holder = lock->holder;
+      /* Recursively donate priority up the chain. */
+      while (holder)
+        {
+          if (holder->priority < cur->priority)
+            {
+              holder->priority = cur->priority;
+              holder = holder->waiting_on_lock ? holder->waiting_on_lock->holder : NULL;
+            }
+          else
+            {
+              break; 
+            }
+        }
+    }
+  
   sema_down (&lock->semaphore);
-  lock->holder = thread_current ();
+
+  /* After acquiring the lock */
+  cur->waiting_on_lock = NULL;
+  lock->holder = cur;
+  list_push_back (&cur->locks_held, &lock->elem);
 }
 
 /** Tries to acquires LOCK and returns true if successful or false
@@ -248,14 +256,38 @@ lock_try_acquire (struct lock *lock)
    An interrupt handler cannot acquire a lock, so it does not
    make sense to try to release a lock within an interrupt
    handler. */
+/* MORE ROBUST corrected lock_release() in synch.c */
 void
 lock_release (struct lock *lock) 
 {
+  struct thread *cur = thread_current ();
+  
   ASSERT (lock != NULL);
   ASSERT (lock_held_by_current_thread (lock));
 
-  lock->holder = NULL;
+  list_remove (&lock->elem);
+  
+  /* Recalculate the thread's priority. */
+  int max_priority = cur->base_priority;
+  if (!list_empty(&cur->locks_held))
+    {
+      struct list_elem *e = list_front(&cur->locks_held);
+      struct lock *highest_lock = list_entry(e, struct lock, elem);
+      if (!list_empty(&highest_lock->semaphore.waiters))
+      {
+        int highest_waiter_priority = list_entry(list_front(&highest_lock->semaphore.waiters), struct thread, elem)->priority;
+        if (highest_waiter_priority > max_priority)
+        {
+          max_priority = highest_waiter_priority;
+        }
+      }
+    }
+  cur->priority = max_priority;
+  
+  lock->holder = NULL;  
   sema_up (&lock->semaphore);
+  
+  thread_yield_if_needed ();
 }
 
 /** Returns true if the current thread holds LOCK, false
@@ -340,12 +372,8 @@ cond_signal (struct condition *cond, struct lock *lock UNUSED)
   ASSERT (lock_held_by_current_thread (lock));
 
   if (!list_empty (&cond->waiters)) 
-  {
-    /* Sort waiters by priority before selecting one to wake up */
-    list_sort(&cond->waiters, priority_greater, NULL);
     sema_up (&list_entry (list_pop_front (&cond->waiters),
                           struct semaphore_elem, elem)->semaphore);
-  }
 }
 
 /** Wakes up all threads, if any, waiting on COND (protected by
