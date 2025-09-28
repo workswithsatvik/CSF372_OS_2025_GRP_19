@@ -164,99 +164,100 @@ lock_try_acquire (struct lock *lock)
     return success;
 }
 
-/** Acquire lock, blocking if necessary.
-   Implements priority donation.
-   Must not be called in interrupt handler. */
-void
-lock_acquire (struct lock *lock)
+/** Acquire a lock, blocking as needed.
+    Handles recursive priority donation across lock chains.
+    Not permitted in interrupt context. */
+void lock_acquire(struct lock *lock)
 {
-    struct thread *cur = thread_current ();
-    struct thread *holder;
-    
-    ASSERT (lock != NULL);
-    ASSERT (!intr_context ());
-    ASSERT (!lock_held_by_current_thread (lock));
-    
-    /* PRIORITY DONATION: If lock is held, donate our priority */
-    if (lock->holder != NULL)
+    struct thread *current = thread_current();
+    struct thread *next_holder;
+
+    ASSERT(lock);
+    ASSERT(!intr_context());
+    ASSERT(!lock_held_by_current_thread(lock));
+
+    // If lock is busy, initiate priority handoff up the waiting chain
+    if (lock->holder)
     {
-        cur->waiting_on_lock = lock;
-        holder = lock->holder;
-        
-        /* Recursively donate priority up the chain */
-        while (holder)
+        current->waiting_on_lock = lock;
+        next_holder = lock->holder;
+
+        // Pass priority up the chain recursively
+        for (;;)
         {
-            if (holder->priority < cur->priority)
+            if (next_holder->priority < current->priority)
             {
-                holder->priority = cur->priority;
-                /* Follow the chain if holder is also waiting */
-                holder = holder->waiting_on_lock ? 
-                        holder->waiting_on_lock->holder : NULL;
+                next_holder->priority = current->priority;
+                // Step up the chain if lock waiting, otherwise exit
+                next_holder = next_holder->waiting_on_lock ?
+                              next_holder->waiting_on_lock->holder : NULL;
+                if (!next_holder) break;
             }
             else
             {
-                break; /* No need to continue if priority is already high enough */
+                break; // If donation isn't needed, exit chain
             }
         }
     }
-    
-    /* Actually acquire the lock */
-    sema_down (&lock->semaphore);
-    
-    /* Update bookkeeping after acquiring lock */
-    cur->waiting_on_lock = NULL;
-    lock->holder = cur;
-    list_push_back (&cur->locks_held, &lock->elem);
+
+    // Semaphore: acquire lock now available
+    sema_down(&lock->semaphore);
+
+    // Clean up after acquiring lock
+    current->waiting_on_lock = NULL;
+    lock->holder = current;
+    list_push_back(&current->locks_held, &lock->elem);
 }
 
-/** Release lock held by current thread.
-   Recalculates priority after releasing.
-   Cannot be called in interrupt handler. */
-void
-lock_release (struct lock *lock) 
+
+// Helper to determine the highest priority among waiters for a set of locks
+int get_highest_waiter_priority(struct thread *th)
 {
-    struct thread *cur = thread_current ();
-    int max_priority;
-    
-    ASSERT (lock != NULL);
-    ASSERT (lock_held_by_current_thread (lock));
-    
-    /* Remove lock from list of held locks */
-    list_remove (&lock->elem);
-    
-    /* PRIORITY DONATION: Recalculate thread's priority */
-    max_priority = cur->base_priority;
-    
-    /* Check if we're still holding locks with waiting threads */
-    if (!list_empty(&cur->locks_held))
+    int result = th->base_priority;
+
+    if (!list_empty(&th->locks_held))
     {
-        struct list_elem *e = list_front(&cur->locks_held);
-        struct lock *highest_lock = list_entry(e, struct lock, elem);
-        
-        /* Find highest priority among waiters on our remaining locks */
-        if (!list_empty(&highest_lock->semaphore.waiters))
+        struct lock *lock_ptr = list_entry(list_front(&th->locks_held), struct lock, elem);
+
+        if (!list_empty(&lock_ptr->semaphore.waiters))
         {
-            struct thread *highest_waiter = list_entry(
-                list_front(&highest_lock->semaphore.waiters), 
-                struct thread, elem);
-            
-            if (highest_waiter->priority > max_priority)
-            {
-                max_priority = highest_waiter->priority;
-            }
+            struct thread *wait_thr = list_entry(list_front(&lock_ptr->semaphore.waiters), struct thread, elem);
+            if (wait_thr->priority > result)
+                result = wait_thr->priority;
         }
     }
-    
-    /* Update our priority */
-    cur->priority = max_priority;
-    
-    /* Release the lock */
-    lock->holder = NULL;  
-    sema_up (&lock->semaphore);
-    
-    /* Yield if necessary after priority change */
-    thread_yield_if_needed ();
+    return result;
 }
+
+// Helper to update the thread's priority
+void update_thread_priority_after_release(struct thread *th)
+{
+    th->priority = get_highest_waiter_priority(th);
+}
+
+/** Release ownership of lock and recalculate priority.
+    Should not be in interrupt context. */
+void lock_release(struct lock *lock)
+{
+    struct thread *current = thread_current();
+
+    ASSERT(lock);
+    ASSERT(lock_held_by_current_thread(lock));
+
+    // Remove this lock from current thread’s held set
+    list_remove(&lock->elem);
+
+    // Update effective priority using helpers
+    update_thread_priority_after_release(current);
+
+    // Relinquish lock and wake any waiters
+    lock->holder = NULL;
+    sema_up(&lock->semaphore);
+
+    // Reschedule if necessary after priority change
+    thread_yield_if_needed();
+}
+
 
 /** Check if current thread holds the given lock.
    Testing if another thread holds a lock would be racy. */

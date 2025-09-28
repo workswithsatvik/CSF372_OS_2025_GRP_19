@@ -77,32 +77,45 @@ static tid_t allocate_tid (void);
 
 /** Priority comparison function for ordered list insertion.
     Returns true if thread A has higher priority than thread B. */
-bool
-thread_priority_compare (const struct list_elem *a,
-                         const struct list_elem *b,
-                         void *aux UNUSED)
+bool thread_priority_compare(const struct list_elem *lhs,
+                             const struct list_elem *rhs,
+                             void *aux UNUSED)
 {
-    const struct thread *ta = list_entry (a, struct thread, elem);
-    const struct thread *tb = list_entry (b, struct thread, elem);
-    return ta->priority > tb->priority;
+    // Extract threads from list elements
+    const struct thread *thread_left = list_entry(lhs, struct thread, elem);
+    const struct thread *thread_right = list_entry(rhs, struct thread, elem);
+
+    // Return true if left thread has higher priority than right thread
+    return thread_left->priority > thread_right->priority;
 }
 
+
 /** Check if current thread should yield to higher priority thread */
-void
-thread_yield_if_needed (void)
+void thread_yield_if_needed(void)
 {
-    enum intr_level old_level = intr_disable ();
-    
+    enum intr_level prev = intr_disable();
+    int highest_priority_found = -1;
+
     if (!list_empty(&ready_list))
     {
-        struct thread *front = list_entry(list_front(&ready_list), 
-                                         struct thread, elem);
-        if (thread_current()->priority < front->priority)
+        struct list_elem *e;
+        // Find the highest priority in ready_list
+        for (e = list_begin(&ready_list); e != list_end(&ready_list); e = list_next(e))
+        {
+            struct thread *t = list_entry(e, struct thread, elem);
+            if (t->priority > highest_priority_found)
+                highest_priority_found = t->priority;
+        }
+        // If anyone in ready_list is higher, yield
+        if (thread_current()->priority < highest_priority_found)
+        {
             thread_yield();
+        }
     }
-    
-    intr_set_level(old_level);
+
+    intr_set_level(prev);
 }
+
 
 /* ========== INITIALIZATION FUNCTIONS ========== */
 
@@ -201,23 +214,31 @@ thread_block (void)
 }
 
 /** Unblock a thread and add to ready queue in priority order */
-void
-thread_unblock (struct thread *t) 
+// Helper to insert in ready list based on priority
+void insert_ready_priority(struct list *ready_list, struct list_elem *thread_elem)
 {
-    enum intr_level old_level;
-
-    ASSERT (is_thread (t));
-
-    old_level = intr_disable ();
-    ASSERT (t->status == THREAD_BLOCKED);
-    
-    /* PRIORITY SCHEDULING: Insert in priority order */
-    list_insert_ordered (&ready_list, &t->elem, 
-                        thread_priority_compare, NULL);
-    
-    t->status = THREAD_READY;
-    intr_set_level (old_level);
+    list_insert_ordered(ready_list, thread_elem, thread_priority_compare, NULL);
 }
+
+void thread_unblock(struct thread *t)
+{
+    enum intr_level prev;
+    
+    // Validation and interrupt handling
+    ASSERT(is_thread(t));
+    prev = intr_disable();
+    ASSERT(t->status == THREAD_BLOCKED);
+
+    // Ready list insertion via helper
+    insert_ready_priority(&ready_list, &t->elem);
+
+    // Mark as ready
+    t->status = THREAD_READY;
+
+    // Restore previous interrupt status
+    intr_set_level(prev);
+}
+
 
 /** Exit current thread */
 void
@@ -291,38 +312,83 @@ thread_tid (void)
 /* ========== PRIORITY FUNCTIONS ========== */
 
 /** Set thread priority with donation support */
-void
-thread_set_priority (int new_priority) 
+/* Helper: returns true if t->elem is in ready_list. Call with interrupts disabled. */
+static bool
+thread_is_on_ready_list (struct thread *t)
 {
-    enum intr_level old_level = intr_disable ();
-    struct thread *cur = thread_current ();
-    
-    /* Update base priority */
-    cur->base_priority = new_priority;
-
-    /* Update effective priority if appropriate */
-    if (new_priority > cur->priority || list_empty(&cur->locks_held))
-    {
-        cur->priority = new_priority;
-    }
-
-    /* Check if we need to yield to higher priority thread */
-    if (!list_empty (&ready_list))
-    {
-        struct thread *front = list_entry (list_front (&ready_list), 
-                                          struct thread, elem);
-        if (cur->priority < front->priority)
-            thread_yield ();
-    }
-
-    intr_set_level (old_level);
+  struct list_elem *e;
+  for (e = list_begin (&ready_list); e != list_end (&ready_list); e = list_next (e))
+    if (e == &t->elem)
+      return true;
+  return false;
 }
 
-/** Get current thread's priority */
-int
-thread_get_priority (void) 
+/* Helper: reinsert thread in ready_list if it is present (keep ordering). Call with interrupts disabled. */
+static void
+reinsert_if_on_ready_list (struct thread *t)
 {
-    return thread_current ()->priority;
+  if (t == NULL)
+    return;
+  if (thread_is_on_ready_list (t))
+    {
+      list_remove (&t->elem);
+      list_insert_ordered (&ready_list, &t->elem, thread_priority_compare, NULL);
+    }
+}
+
+/* Set current thread's priority (base), preserve donations, yield if necessary. */
+void
+thread_set_priority (int new_priority)
+{
+  enum intr_level old_level = intr_disable ();
+  struct thread *cur = thread_current ();
+
+  /* Update base priority */
+  cur->base_priority = new_priority;
+
+  /* If raising base priority, possibly raise effective priority */
+  if (new_priority > cur->priority)
+    {
+      cur->priority = new_priority;
+      /* If this thread is on ready_list, reinsert to reflect new priority */
+      reinsert_if_on_ready_list (cur);
+    }
+  else
+    {
+      /* Lowering base: recompute effective priority from remaining donations. */
+      int max_prio = cur->base_priority;
+      struct list_elem *e;
+      for (e = list_begin (&cur->locks_held); e != list_end (&cur->locks_held); e = list_next (e))
+        {
+          struct lock *lk = list_entry (e, struct lock, elem);
+          if (!list_empty (&lk->semaphore.waiters))
+            {
+              struct thread *top_waiter = list_entry (list_front (&lk->semaphore.waiters),
+                                                      struct thread, elem);
+              if (top_waiter->priority > max_prio)
+                max_prio = top_waiter->priority;
+            }
+        }
+      cur->priority = max_prio;
+      /* If on ready_list, reinsert (position may change) */
+      reinsert_if_on_ready_list (cur);
+    }
+
+  /* If some ready thread now outranks current, yield immediately */
+  if (!list_empty (&ready_list))
+    {
+      struct thread *front = list_entry (list_front (&ready_list), struct thread, elem);
+      if (front->priority > cur->priority)
+        thread_yield ();
+    }
+
+  intr_set_level (old_level);
+}
+
+int
+thread_get_priority (void)
+{
+  return thread_current ()->priority;
 }
 
 /* ========== ADVANCED SCHEDULER FUNCTIONS (NOT IMPLEMENTED) ========== */
