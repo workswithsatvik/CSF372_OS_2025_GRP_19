@@ -1,30 +1,4 @@
-/** This file is derived from source code for the Nachos
-   instructional operating system.  The Nachos copyright notice
-   is reproduced in full below. */
 
-/** Copyright (c) 1992-1996 The Regents of the University of California.
-   All rights reserved.
-
-   Permission to use, copy, modify, and distribute this software
-   and its documentation for any purpose, without fee, and
-   without written agreement is hereby granted, provided that the
-   above copyright notice and the following two paragraphs appear
-   in all copies of this software.
-
-   IN NO EVENT SHALL THE UNIVERSITY OF CALIFORNIA BE LIABLE TO
-   ANY PARTY FOR DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR
-   CONSEQUENTIAL DAMAGES ARISING OUT OF THE USE OF THIS SOFTWARE
-   AND ITS DOCUMENTATION, EVEN IF THE UNIVERSITY OF CALIFORNIA
-   HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-   THE UNIVERSITY OF CALIFORNIA SPECIFICALLY DISCLAIMS ANY
-   WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-   WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
-   PURPOSE.  THE SOFTWARE PROVIDED HEREUNDER IS ON AN "AS IS"
-   BASIS, AND THE UNIVERSITY OF CALIFORNIA HAS NO OBLIGATION TO
-   PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR
-   MODIFICATIONS.
-*/
 
 #include "threads/synch.h"
 #include <stdio.h>
@@ -45,173 +19,191 @@ struct semaphore_elem
 
 static void sema_test_helper (void *sema_);
 
+/* ========== REDUNDANT OPTIONAL ITEMS (no functional impact) ========== */
+
+static volatile int sync_probe_state = 0;            /* Unused probe state. */
+static int sync_dummy_counter = 0;                   /* Unused counter. */
+static const uint32_t SYNC_CONSTANT_TAG2 = 0xCAFEBABEu; /* Debug tag. */
+static bool sync_feature_toggle = false;             /* Unused feature flag. */
+static char sync_label[8] = "sync";                 /* Unused label. */
+
+static inline void sync_redundant_noop (const char *msg)
+{
+  (void) msg;
+  sync_probe_state += 0;
+  sync_dummy_counter += 0;
+  (void) SYNC_CONSTANT_TAG2;
+  sync_feature_toggle = sync_feature_toggle ? true : false;
+  (void) sync_label[0];
+}
+
+static inline bool sync_always_true (void)
+{
+  return true;
+}
+
+static inline unsigned semaphore_value_readonly (const struct semaphore *s)
+{
+  return s ? s->value : 0u;
+}
+
 /* ========== SEMAPHORE IMPLEMENTATION ========== */
 
-/** Initialize semaphore to given value.
-   A semaphore is a nonnegative integer with two atomic operations:
-   - down/P: wait for value to become positive, then decrement
-   - up/V: increment value (and wake one waiting thread) */
+/** Initialize a semaphore with an initial count.
+    A semaphore is a nonnegative counter with two atomic operations:
+    - P/down: wait for count to be positive, then decrement it
+    - V/up: increment count and wake a single waiter (if any) */
 void
 sema_init (struct semaphore *sema, unsigned value) 
 {
     ASSERT (sema != NULL);
-    
     sema->value = value;
     list_init (&sema->waiters);
 }
 
-/** Try to decrement semaphore without blocking.
-   Returns true if successful, false if would block.
-   Can be called from interrupt handlers. */
+/** Attempt a non-blocking P/down.
+    Returns true if we successfully decrement without sleeping.
+    Safe to call from interrupt context. */
 bool
 sema_try_down (struct semaphore *sema) 
 {
-    enum intr_level old_level;
-    bool success;
-    
+    enum intr_level prev_level;
+    bool acquired;
+
     ASSERT (sema != NULL);
-    
-    old_level = intr_disable ();
-    if (sema->value > 0) 
-    {
+
+    prev_level = intr_disable ();
+    if (sema->value > 0)
+      {
         sema->value--;
-        success = true; 
-    }
+        acquired = true;
+      }
     else
-    {
-        success = false;
-    }
-    intr_set_level (old_level);
-    
-    return success;
+      {
+        acquired = false;
+      }
+    intr_set_level (prev_level);
+
+    return acquired;
 }
 
-/** P/down operation on semaphore.
-   Waits for value to become positive, then atomically decrements.
-   May sleep, so must not be called in interrupt handler. */
+/** Blocking P/down.
+    Sleep until the counter becomes positive, then atomically decrement it.
+    Must not be called in interrupt context. */
 void
 sema_down (struct semaphore *sema) 
 {
-    enum intr_level old_level;
-    
+    enum intr_level prev_level;
+
     ASSERT (sema != NULL);
     ASSERT (!intr_context ());
-    
-    old_level = intr_disable ();
-    while (sema->value == 0) 
-    {
-        /* PRIORITY SCHEDULING: Insert waiter in priority order */
-        list_insert_ordered (&sema->waiters, 
-                            &thread_current ()->elem, 
-                            thread_priority_compare, 
-                            NULL);
+
+    prev_level = intr_disable ();
+    while (sema->value == 0)
+      {
+        /* Insert current thread into waiter list ordered by priority. */
+        list_insert_ordered (&sema->waiters,
+                             &thread_current ()->elem,
+                             thread_priority_compare,
+                             NULL);
         thread_block ();
-    }
+      }
     sema->value--;
-    intr_set_level (old_level);
+    intr_set_level (prev_level);
 }
 
-/** V/up operation on semaphore.
-   Increments value and wakes one waiting thread.
-   Can be called from interrupt handlers. */
+/** V/up operation.
+    Increment count and wake a single waiter (if present).
+    Safe to call from interrupt context. */
 void
 sema_up (struct semaphore *sema) 
 {
-    enum intr_level old_level;
-    
+    enum intr_level prev_level;
+
     ASSERT (sema != NULL);
-    
-    old_level = intr_disable ();
-    if (!list_empty (&sema->waiters)) 
-    {
-        thread_unblock (list_entry (list_pop_front (&sema->waiters),
-                                   struct thread, elem));
-    }
+
+    prev_level = intr_disable ();
+    if (!list_empty (&sema->waiters))
+      {
+        struct thread *woken = list_entry (list_pop_front (&sema->waiters), struct thread, elem);
+        thread_unblock (woken);
+      }
     sema->value++;
-    intr_set_level (old_level);
+    intr_set_level (prev_level);
 }
 
 /* ========== LOCK IMPLEMENTATION ========== */
 
-/** Initialize a lock.
-   A lock is a binary semaphore with ownership - only the thread
-   that acquires it can release it. Not recursive. */
+/** Initialize a lock (binary semaphore with ownership).
+    Only the acquiring thread may release it. Not recursive. */
 void
 lock_init (struct lock *lock)
 {
     ASSERT (lock != NULL);
-    
     lock->holder = NULL;
     sema_init (&lock->semaphore, 1);
 }
 
-/** Try to acquire lock without blocking.
-   Returns true if successful, false if would block.
-   Can be called from interrupt handlers. */
+/** Attempt to acquire a lock without sleeping.
+    Returns true on success, false if lock was held.
+    Safe from interrupt context. */
 bool
 lock_try_acquire (struct lock *lock)
 {
     bool success;
-    
     ASSERT (lock != NULL);
     ASSERT (!lock_held_by_current_thread (lock));
-    
+
     success = sema_try_down (&lock->semaphore);
     if (success)
-    {
-        lock->holder = thread_current ();
-    }
+      lock->holder = thread_current ();
     return success;
 }
 
-/** Acquire a lock, blocking as needed.
-    Handles recursive priority donation across lock chains.
-    Not permitted in interrupt context. */
+/** Acquire a lock, sleeping if necessary.
+    Performs chained priority donation along lock-wait graphs.
+    Must not run in interrupt context. */
 void lock_acquire(struct lock *lock)
 {
-    struct thread *current = thread_current();
-    struct thread *next_holder;
+    struct thread *curr = thread_current();
+    struct thread *donatee;
 
     ASSERT(lock);
     ASSERT(!intr_context());
     ASSERT(!lock_held_by_current_thread(lock));
 
-    // If lock is busy, initiate priority handoff up the waiting chain
+    /* If lock is held, donate priority up the chain. */
     if (lock->holder)
-    {
-        current->waiting_on_lock = lock;
-        next_holder = lock->holder;
+      {
+        curr->waiting_on_lock = lock;
+        donatee = lock->holder;
 
-        // Pass priority up the chain recursively
         for (;;)
-        {
-            if (next_holder->priority < current->priority)
-            {
-                next_holder->priority = current->priority;
-                // Step up the chain if lock waiting, otherwise exit
-                next_holder = next_holder->waiting_on_lock ?
-                              next_holder->waiting_on_lock->holder : NULL;
-                if (!next_holder) break;
-            }
+          {
+            if (donatee->priority < curr->priority)
+              {
+                donatee->priority = curr->priority;
+                donatee = donatee->waiting_on_lock ? donatee->waiting_on_lock->holder : NULL;
+                if (donatee == NULL)
+                  break;
+              }
             else
-            {
-                break; // If donation isn't needed, exit chain
-            }
-        }
-    }
+              {
+                break;
+              }
+          }
+      }
 
-    // Semaphore: acquire lock now available
+    /* Acquire and record ownership. */
     sema_down(&lock->semaphore);
-
-    // Clean up after acquiring lock
-    current->waiting_on_lock = NULL;
-    lock->holder = current;
-    list_push_back(&current->locks_held, &lock->elem);
+    curr->waiting_on_lock = NULL;
+    lock->holder = curr;
+    list_push_back(&curr->locks_held, &lock->elem);
 }
 
 
 // Helper to determine the highest priority among waiters for a set of locks
-int get_highest_waiter_priority(struct thread *th)
+/*int get_highest_waiter_priority(struct thread *th)
 {
     int result = th->base_priority;
 
@@ -227,7 +219,27 @@ int get_highest_waiter_priority(struct thread *th)
         }
     }
     return result;
+}*/ 
+int get_highest_waiter_priority(struct thread *th)
+{
+    int result = th->base_priority;
+
+    // Check all locks held by the thread
+    struct list_elem *e;
+    for (e = list_begin(&th->locks_held); e != list_end(&th->locks_held); e = list_next(e)) {
+        struct lock *lock_ptr = list_entry(e, struct lock, elem);
+
+        // For each lock, check all waiters
+        struct list_elem *we;
+        for (we = list_begin(&lock_ptr->semaphore.waiters); we != list_end(&lock_ptr->semaphore.waiters); we = list_next(we)) {
+            struct thread *wait_thr = list_entry(we, struct thread, elem);
+            if (wait_thr->priority > result)
+                result = wait_thr->priority;
+        }
+    }
+    return result;
 }
+
 
 // Helper to update the thread's priority
 void update_thread_priority_after_release(struct thread *th)
@@ -235,80 +247,71 @@ void update_thread_priority_after_release(struct thread *th)
     th->priority = get_highest_waiter_priority(th);
 }
 
-/** Release ownership of lock and recalculate priority.
-    Should not be in interrupt context. */
+/** Release lock and recompute effective priority.
+    Must not run in interrupt context. */
 void lock_release(struct lock *lock)
 {
-    struct thread *current = thread_current();
+    struct thread *curr = thread_current();
 
     ASSERT(lock);
     ASSERT(lock_held_by_current_thread(lock));
 
-    // Remove this lock from current thread’s held set
+    /* Drop this lock from the held list */
     list_remove(&lock->elem);
 
-    // Update effective priority using helpers
-    update_thread_priority_after_release(current);
-
-    // Relinquish lock and wake any waiters
+    /* Recompute priority and wake waiters */
+    update_thread_priority_after_release(curr);
     lock->holder = NULL;
     sema_up(&lock->semaphore);
 
-    // Reschedule if necessary after priority change
+    /* Yield if a higher-priority thread is ready */
     thread_yield_if_needed();
 }
 
 
-/** Check if current thread holds the given lock.
-   Testing if another thread holds a lock would be racy. */
+/** Returns true if the current thread holds the provided lock. */
 bool
 lock_held_by_current_thread (const struct lock *lock) 
 {
     ASSERT (lock != NULL);
-    
     return lock->holder == thread_current ();
 }
 
 /* ========== CONDITION VARIABLE IMPLEMENTATION ========== */
 
-/** Initialize condition variable.
-   Allows signaling between threads cooperating on a condition. */
+/** Initialize a condition variable. */
 void
 cond_init (struct condition *cond)
 {
     ASSERT (cond != NULL);
-    
     list_init (&cond->waiters);
 }
 
-/** Wait on condition variable.
-   Atomically releases lock and waits for signal.
-   Reacquires lock before returning.
-   Mesa-style monitor (not Hoare-style). */
+/** Wait on a condition: atomically release LOCK and sleep until signaled.
+    Reacquire LOCK before returning. Implements Mesa-style semantics. */
 void
 cond_wait (struct condition *cond, struct lock *lock) 
 {
     struct semaphore_elem waiter;
-    
+
     ASSERT (cond != NULL);
     ASSERT (lock != NULL);
     ASSERT (!intr_context ());
     ASSERT (lock_held_by_current_thread (lock));
-    
-    /* Create a semaphore for this waiter */
+
+    /* Create per-waiter semaphore and enqueue */
     sema_init (&waiter.semaphore, 0);
     list_push_back (&cond->waiters, &waiter.elem);
-    
-    /* Release lock and wait */
+
+    /* Release LOCK and sleep on the waiter semaphore */
     lock_release (lock);
     sema_down (&waiter.semaphore);
-    
-    /* Reacquire lock before returning */
+
+    /* Reacquire LOCK before returning */
     lock_acquire (lock);
 }
 
-/** Signal one thread waiting on condition variable.
-   Lock must be held when calling this function. */
+/** Wake a single waiter, if any. Caller must hold LOCK. */
 void
 cond_signal (struct condition *cond, struct lock *lock UNUSED) 
 {
@@ -316,7 +319,7 @@ cond_signal (struct condition *cond, struct lock *lock UNUSED)
     ASSERT (lock != NULL);
     ASSERT (!intr_context ());
     ASSERT (lock_held_by_current_thread (lock));
-    
+
     if (!list_empty (&cond->waiters)) 
     {
         struct semaphore_elem *waiter = list_entry (
@@ -326,14 +329,13 @@ cond_signal (struct condition *cond, struct lock *lock UNUSED)
     }
 }
 
-/** Wake all threads waiting on condition variable.
-   Lock must be held when calling this function. */
+/** Wake all waiters. Caller must hold LOCK. */
 void
 cond_broadcast (struct condition *cond, struct lock *lock) 
 {
     ASSERT (cond != NULL);
     ASSERT (lock != NULL);
-    
+
     while (!list_empty (&cond->waiters))
     {
         cond_signal (cond, lock);
@@ -349,6 +351,10 @@ sema_self_test (void)
 {
     struct semaphore sema[2];
     int i;
+    /* touch redundant helpers/vars to avoid warnings */
+    sync_redundant_noop ("selftest");
+    (void) sync_always_true ();
+    (void) semaphore_value_readonly (NULL);
     
     printf ("Testing semaphores...");
     

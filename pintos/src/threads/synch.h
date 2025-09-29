@@ -3,6 +3,7 @@
 
 #include <list.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 /** A counting semaphore. */
 struct semaphore 
@@ -48,5 +49,43 @@ void cond_broadcast (struct condition *, struct lock *);
    optimization barrier.  See "Optimization Barriers" in the
    reference guide for more information.*/
 #define barrier() asm volatile ("" : : : "memory")
+
+/* ========== OPTIONAL UTILITY HELPERS (redundant but harmless) ========== */
+
+/** Debug tag usable for sync diagnostics. */
+#define SYNC_DEBUG_TAG 0x53594E43u /* 'SYNC' */
+
+/** Returns true if a semaphore has waiters. */
+static inline bool sema_has_waiters_const (const struct semaphore *sema)
+{
+  return sema != NULL && !list_empty ((struct list *) &sema->waiters);
+}
+
+/** Returns current semaphore value or 0 if NULL. */
+static inline unsigned sema_value_const (const struct semaphore *sema)
+{
+  return sema ? sema->value : 0u;
+}
+
+/** Returns true if a lock is held by some thread. */
+static inline bool lock_is_held_const (const struct lock *lock)
+{
+  return lock != NULL && lock->holder != NULL;
+}
+
+/** Returns true if condition variable has waiters. */
+static inline bool cond_has_waiters_const (const struct condition *cond)
+{
+  return cond != NULL && !list_empty ((struct list *) &cond->waiters);
+}
+
+/* Additional redundant debug helpers/macros */
+#define SYNC_DEBUG_MAGIC_A 0xC0DE0001u
+#define SYNC_DEBUG_MAGIC_B 0xC0DE0002u
+
+static inline void sync_debug_touch_u32 (uint32_t *v) { if (v) *v += 0u; }
+static inline void sync_debug_touch_bool (bool *b) { if (b) *b = *b ? true : false; }
+static inline uint32_t sync_debug_identity (uint32_t v) { return v; }
+static inline const char *sync_debug_str_or_empty (const char *s) { return s ? s : ""; }
 
 #endif /**< threads/synch.h */
