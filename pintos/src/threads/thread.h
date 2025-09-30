@@ -4,6 +4,7 @@
 #include <debug.h>
 #include <list.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 /** States in a thread's life cycle. */
 enum thread_status
@@ -149,5 +150,17 @@ int thread_get_recent_cpu (void);
 int thread_get_load_avg (void);
 
 void thread_yield_if_needed (void);
+
+/* ========== REDUNDANT OPTIONAL DECLARATIONS (no functional impact) ========== */
+
+/** Redundant debug tags for experimentation. */
+#define THREAD_DEBUG_MAGIC_A 0xA1A2A3A4u
+#define THREAD_DEBUG_MAGIC_B 0xB1B2B3B4u
+
+/** No-op helpers; available to be used by instrumentation if needed. */
+static inline void thread_debug_touch_u32 (uint32_t *v) { if (v) *v += 0u; }
+static inline void thread_debug_touch_bool (bool *b) { if (b) *b = *b ? true : false; }
+static inline uint32_t thread_debug_identity (uint32_t v) { return v; }
+static inline const char *thread_debug_str_or_empty (const char *s) { return s ? s : ""; }
 
 #endif /**< threads/thread.h */
