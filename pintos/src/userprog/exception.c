@@ -4,6 +4,7 @@
 #include "userprog/gdt.h"
 #include "threads/interrupt.h"
 #include "threads/thread.h"
+#include "threads/vaddr.h"  // Add this include for is_user_vaddr
 #include "vm/page.h"
 
 /* Number of page faults processed. */
@@ -128,37 +129,39 @@ page_fault (struct intr_frame *f)
   bool user;         /* True: access by user, false: access by kernel. */
   void *fault_addr;  /* Fault address. */
 
-  /* Obtain faulting address, the virtual address that was
-     accessed to cause the fault.  It may point to code or to
-     data.  It is not necessarily the address of the instruction
-     that caused the fault (that's f->eip).
-     See [IA32-v2a] "MOV--Move to/from Control Registers" and
-     [IA32-v3a] 5.15 "Interrupt 14--Page Fault Exception
-     (#PF)". */
+  /* Get the fault address */
   asm ("movl %%cr2, %0" : "=r" (fault_addr));
 
-  /* Turn interrupts back on (they were only off so that we could
-     be assured of reading CR2 before it changed). */
+  /* Get fault details from error code */
+  not_present = (f->error_code & PF_P) == 0;
+  write = (f->error_code & PF_W) != 0;
+  user = (f->error_code & PF_U) != 0;
+
+  /* Check for invalid memory access */
+  if (!is_user_vaddr (fault_addr) || fault_addr == NULL)
+    {
+      kill (f);
+      return;
+    }
+
+  /* Turn interrupts back on */
   intr_enable ();
 
+  /* Handle read-only violations immediately */
+  if (!not_present)
+    {
+      kill (f);
+      return;
+    }
 
-  /* TODO: Determine cause of fault
-       - not_present: page not present
-       - write: access was a write
-       - user: access by user
-   */
+  /* Save the user's stack pointer */
+  if (user)
+    thread_current()->user_esp = f->esp;
 
-   /* TODO: Implement demand paging here
-       - Call your page_in() or similar
-       - Allocate stack pages if necessary
-       - Evict pages if needed
-       - Return to user if successful
-    */
+  /* Try to handle the page fault through demand paging */
+  if (page_in (fault_addr))
+    return;
 
-  printf ("Page fault at %p: %s error %s page in %s context.\n",
-          fault_addr,
-          not_present ? "not present" : "rights violation",
-          write ? "writing" : "reading",
-          user ? "user" : "kernel");
+  /* If we get here, the page fault could not be handled */
   kill (f);
 }

@@ -40,20 +40,31 @@ page_exit (void)
 static struct page *
 page_for_addr (const void *address)
 {
-  // TODO: Round addr down to page boundary with pg_round_down()
-  // TODO: Construct a temporary vm_page with this addr
-  // TODO: Use hash_find to look it up
-  // TODO: Return the found vm_page (or NULL if not found)
+  if (address < PHYS_BASE)
+    {
+      struct thread *t = thread_current ();
+      struct page p;
+      struct hash_elem *e;
 
-
-   /* -We need to determine if the program is attempting to access the stack.
-         -First, we ensure that the address is not beyond the bounds of the stack space (1 MB in this
-          case).
-         -As long as the user is attempting to acsess an address within 32 bytes (determined by the space
-          needed for a PUSHA command) of the stack pointers, we assume that the address is valid. In that
-          case, we should allocate one more stack page accordingly.
-      */
-
+      /* Create a temporary page struct to look up in hash table */
+      p.addr = pg_round_down (address);
+      e = hash_find (t->pages, &p.hash_elem);
+      
+      if (e != NULL)
+        return hash_entry (e, struct page, hash_elem);
+      
+      /* Check if this is a valid stack access */
+      if ((uint8_t *) address >= ((uint8_t *) PHYS_BASE - STACK_MAX))
+        {
+          void *esp = t->user_esp;
+          /* Only allow stack growth for references near the stack pointer */
+          if (address >= esp - 32 && address < PHYS_BASE)
+            {
+              /* Allocate a new page for stack growth */
+              return page_allocate (pg_round_down (address), false);
+            }
+        }
+    }
   return NULL;
 }
 
@@ -211,20 +222,63 @@ page_accessed_recently (struct page *p)
 struct page *
 page_allocate (void *vaddr, bool read_only)
 {
+  struct thread *t = thread_current ();
+  struct page *p = malloc (sizeof *p);
 
+  if (p != NULL)
+    {
+      p->addr = pg_round_down (vaddr);
+      p->read_only = read_only;
+      p->private = !read_only;
+      p->thread = thread_current ();
+      p->frame = NULL;
+      p->sector = (block_sector_t) -1;
+      p->file = NULL;
+      p->file_offset = 0;
+      p->file_bytes = 0;
+
+      if (hash_insert (t->pages, &p->hash_elem) != NULL)
+        {
+          /* Already mapped. */
+          free (p);
+          p = NULL;
+        }
+    }
+  return p;
 }
 
 /* Evicts the page containing address VADDR
    and removes it from the page table. */
 void
-page_deallocate (void *vaddr)
+page_deallocate (void *vaddr) 
 {
-  /* Deallocate (remove) the page for given address.
-   TODO: Implement this function.
-   - Round addr down
-   - Lookup page with page_for_address()
-   - If found, remove from hash (inside lock) and free()
-*/
+  struct thread *t = thread_current ();
+  struct page p;
+  struct hash_elem *e;
+
+  p.addr = pg_round_down (vaddr);
+  e = hash_find (t->pages, &p.hash_elem);
+  if (e != NULL)
+    {
+      struct page *page = hash_entry (e, struct page, hash_elem);
+      
+      frame_lock (page);
+      
+      if (page->frame != NULL)
+        {
+          /* This will handle clearing the page from page table */
+          frame_free (page->frame);
+        }
+      
+      /* Page is already swapped out, no need to handle swap space
+         since it will be reused by the swap system */
+      
+      /* Remove page from process's page table */
+      hash_delete (t->pages, &page->hash_elem);
+      
+      /* Free the page structure itself */
+      free (page);
+    }
 }
 
 /* Returns a hash value for the page that E refers to. */

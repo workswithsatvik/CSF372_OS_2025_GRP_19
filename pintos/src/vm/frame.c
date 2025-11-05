@@ -1,5 +1,7 @@
 #include "vm/frame.h"
 #include <stdio.h>
+#include "threads/thread.h"  // Add this include first since it defines struct thread
+#include "userprog/pagedir.h"
 #include "vm/page.h"
 #include "devices/timer.h"
 #include "threads/init.h"
@@ -146,14 +148,20 @@ frame_lock (struct page *p)
 void
 frame_free (struct frame *f)
 {
-  ASSERT (lock_held_by_current_thread (&f->lock));
+    ASSERT (lock_held_by_current_thread (&f->lock));
           
-  /* TODO: Implement frame freeing.
-     Hint: You need to mark this frame as free again 
-     so it can be reused by other pages.
-     Do NOT remove the lock operations. */
+    /* Clear any mappings in the page table */
+    if (f->page != NULL && f->page->thread != NULL)
+    {
+        pagedir_clear_page (f->page->thread->pagedir, f->page->addr);
+        f->page->frame = NULL;
+    }
 
-  lock_release (&f->lock);
+    /* Mark the frame as free by nullifying its page reference */
+    f->page = NULL;
+
+    /* Release the frame lock */
+    lock_release (&f->lock);
 }
 
 /* Unlocks frame F, allowing it to be evicted.
