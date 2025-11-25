@@ -16,20 +16,20 @@
 #define BOARD_DIM 10
 #define BUFFER_SZ 64
 #define SERVER_IPC_PATH "/osdoc_server_queue"
+#define MAX_HISTORY 5 // Ring Buffer Size
 
 // --- Data Structures ---
 
-// Renamed enum values internally, but mapping is identical
 typedef enum {
     OP_CONN,
     OP_DISCONN,
     OP_FETCH,
     OP_UPDATE,
-    OP_SNAPSHOT_FETCH 
+    OP_SNAPSHOT_FETCH,
+    OP_WIPE,
+    OP_ROLLBACK
 } OpCode;
 
-// Memory layout must match client, so we only change field names if we change them everywhere. 
-// To be safe, we keep the struct layout identical but change the Type Name.
 typedef struct {
     int node_id;
     OpCode op;
@@ -49,15 +49,13 @@ typedef struct {
 char canvas_matrix[BOARD_DIM][BOARD_DIM][BUFFER_SZ];
 pthread_rwlock_t cell_access_controls[BOARD_DIM][BOARD_DIM];
 
+// History Buffer (Ring Buffer)
+char history_buffer[MAX_HISTORY][BOARD_DIM][BOARD_DIM][BUFFER_SZ];
+int history_head = 0; // Where to write the NEXT snapshot
+int history_count = 0; // How many snapshots available
+
 int active_connection_count = 0;
 int server_activity_flag = 0; 
-
-// --- Bogus Functions (Obfuscation) ---
-// This function calculates nonsense but looks technical
-void update_entropy_pool(int seed) {
-    volatile int x = seed;
-    for(int k=0; k<5; k++) { x = (x * 33) ^ k; }
-}
 
 // --- Helper Functions ---
 
@@ -65,7 +63,6 @@ void thread_delay(int ms) {
     struct timespec t_spec;
     t_spec.tv_sec = ms / 1000;
     t_spec.tv_nsec = (ms % 1000) * 1000000;
-    // Random check that does nothing
     if (ms < 0) return; 
     nanosleep(&t_spec, NULL);
 }
@@ -73,44 +70,57 @@ void thread_delay(int ms) {
 static void logger_wrapper(const char *format_str, ...) {
     struct timeval tv_now;
     gettimeofday(&tv_now, NULL);
-    
     struct tm time_info;
     localtime_r(&tv_now.tv_sec, &time_info);
-    
     char time_buf[32];
     strftime(time_buf, sizeof(time_buf), "%H:%M:%S", &time_info);
-
     fprintf(stdout, "%s.%03ld ", time_buf, tv_now.tv_usec / 1000);
-
     va_list arg_ptr;
     va_start(arg_ptr, format_str);
     vfprintf(stdout, format_str, arg_ptr);
     va_end(arg_ptr);
-
     fflush(stdout);
 }
 
 #define log_msg(...) logger_wrapper(__VA_ARGS__)
 
-// --- Core Logic ---
+// --- Persistence ---
+void load_matrix_state() {
+    FILE* input_stream = fopen("output.txt", "r");
+    if (!input_stream) {
+        log_msg("Server: No previous state found. Starting fresh.\n");
+        return;
+    }
+    log_msg("Server: Loading previous state from output.txt...\n");
+    char line_buf[1024];
+    int r = 0;
+    while (fgets(line_buf, sizeof(line_buf), input_stream) && r < BOARD_DIM) {
+        line_buf[strcspn(line_buf, "\n")] = 0;
+        char* token = strtok(line_buf, " ");
+        int c = 0;
+        while (token != NULL && c < BOARD_DIM) {
+            strncpy(canvas_matrix[r][c], token, BUFFER_SZ - 1);
+            canvas_matrix[r][c][BUFFER_SZ - 1] = '\0';
+            token = strtok(NULL, " ");
+            c++;
+        }
+        r++;
+    }
+    fclose(input_stream);
+    log_msg("Server: State loaded successfully.\n");
+}
 
 void save_matrix_state() {
-    // Bogus check
-    if (BOARD_DIM < 1) return;
-
     FILE* output_stream = fopen("output.txt", "w");
     if (!output_stream) return;
-
     for (int r = 0; r < BOARD_DIM; r++) {
         int row_has_data = 0;
-        // Check row emptiness
         for (int c = 0; c < BOARD_DIM; c++) {
             if (strlen(canvas_matrix[r][c]) > 0) {
                 row_has_data = 1;
                 break;
             }
         }
-
         if (row_has_data) {
             int is_start = 1;
             for (int c = 0; c < BOARD_DIM; c++) {
@@ -126,24 +136,65 @@ void save_matrix_state() {
     fclose(output_stream);
 }
 
+// --- History Logic ---
+
+void push_history_internal() {
+    memcpy(history_buffer[history_head], canvas_matrix, sizeof(canvas_matrix));
+    history_head = (history_head + 1) % MAX_HISTORY;
+    if (history_count < MAX_HISTORY) history_count++;
+}
+
+// FIX: Smart snapshot that skips the cell we already hold the lock for.
+// Uses trylock on others to prevent deadlocks. Returns 1 if success, 0 if skipped.
+int save_snapshot_locked(int skip_r, int skip_c) {
+    int locked_cells[BOARD_DIM][BOARD_DIM] = {0};
+    int success = 1;
+
+    // 1. Try to acquire read locks on everything else
+    for(int i=0; i<BOARD_DIM; i++) {
+        for(int j=0; j<BOARD_DIM; j++) {
+            if (i == skip_r && j == skip_c) continue;
+            
+            if (pthread_rwlock_tryrdlock(&cell_access_controls[i][j]) == 0) {
+                locked_cells[i][j] = 1;
+            } else {
+                // Contention detected! Abort snapshot to avoid deadlock/waiting
+                success = 0;
+                goto unlock_all;
+            }
+        }
+    }
+
+    // 2. If we got all locks, save history
+    if (success) {
+        push_history_internal();
+    }
+
+unlock_all:
+    // 3. Release acquired locks
+    for(int i=0; i<BOARD_DIM; i++) {
+        for(int j=0; j<BOARD_DIM; j++) {
+            if (locked_cells[i][j]) {
+                pthread_rwlock_unlock(&cell_access_controls[i][j]);
+            }
+        }
+    }
+    return success;
+}
+
+// --- Worker Logic ---
+
 void* worker_routine(void* arg) {
     PacketData* incoming = (PacketData*)arg;
     PacketReply outgoing;
-    
-    // Clear memory
     memset(&outgoing, 0, sizeof(PacketReply));
-    
-    // Useless calculation
-    update_entropy_pool(incoming->node_id);
 
     mqd_t reply_channel = mq_open(incoming->callback_path, O_WRONLY);
-    
     if (reply_channel == (mqd_t)-1) {
         free(incoming);
         return NULL;
     }
 
-    // Reordered logic slightly where safe
     if (incoming->op == OP_DISCONN) {
         outgoing.status_code = 1;
     }
@@ -152,15 +203,18 @@ void* worker_routine(void* arg) {
         log_msg("Server: Created thread for client %d\n", incoming->node_id);
     } 
     else if (incoming->op == OP_UPDATE) {
-        // Write Request
+        // FIX: Try to lock target FIRST. If busy, drop immediately.
         int lock_res = pthread_rwlock_trywrlock(&cell_access_controls[incoming->r_idx][incoming->c_idx]);
         
         if (lock_res == 0) {
             log_msg("Server: Client %d WRITE LOCK(%d,%d) GRANTED\n", incoming->node_id, incoming->r_idx, incoming->c_idx);
             
+            // FIX: Now that we have the lock, try to snapshot history safely
+            if (!save_snapshot_locked(incoming->r_idx, incoming->c_idx)) {
+                //log_msg("Server: History snapshot skipped due to contention\n");
+            }
+
             strncpy(canvas_matrix[incoming->r_idx][incoming->c_idx], incoming->payload, BUFFER_SZ - 1);
-            canvas_matrix[incoming->r_idx][incoming->c_idx][BUFFER_SZ - 1] = '\0';
-            
             thread_delay(incoming->delay_ms);
             
             log_msg("Server: Client %d UNLOCK(%d,%d)\n", incoming->node_id, incoming->r_idx, incoming->c_idx);
@@ -169,22 +223,19 @@ void* worker_routine(void* arg) {
             outgoing.status_code = 1;
             strcpy(outgoing.data, "SUCCESS");
         } else {
+            // Correctly dropped if busy
             log_msg("Server: Client %d WRITE LOCK(%d,%d) DENIED\n", incoming->node_id, incoming->r_idx, incoming->c_idx);
             outgoing.status_code = 0;
             strcpy(outgoing.data, "DROPPED");
         }
     }
     else if (incoming->op == OP_FETCH || incoming->op == OP_SNAPSHOT_FETCH) {
-        // Read Request
         int lock_res = pthread_rwlock_tryrdlock(&cell_access_controls[incoming->r_idx][incoming->c_idx]);
-        
         if (lock_res == 0) {
             if (incoming->op == OP_FETCH) {
                 log_msg("Server: Client %d READ LOCK(%d,%d) GRANTED\n", incoming->node_id, incoming->r_idx, incoming->c_idx);
             }
-            // Copy data
             strcpy(outgoing.data, canvas_matrix[incoming->r_idx][incoming->c_idx]);
-            
             pthread_rwlock_unlock(&cell_access_controls[incoming->r_idx][incoming->c_idx]);
             outgoing.status_code = 1;
         } else {
@@ -197,6 +248,55 @@ void* worker_routine(void* arg) {
             strcpy(outgoing.data, "DROPPED");
         }
     }
+    else if (incoming->op == OP_WIPE) {
+        log_msg("Server: Client %d initiated GLOBAL WIPE\n", incoming->node_id);
+        
+        for (int i = 0; i < BOARD_DIM; i++)
+            for (int j = 0; j < BOARD_DIM; j++)
+                pthread_rwlock_wrlock(&cell_access_controls[i][j]);
+        
+        push_history_internal();
+
+        for (int i = 0; i < BOARD_DIM; i++)
+            for (int j = 0; j < BOARD_DIM; j++)
+                memset(canvas_matrix[i][j], 0, BUFFER_SZ);
+        
+        thread_delay(500); 
+        
+        for (int i = 0; i < BOARD_DIM; i++)
+            for (int j = 0; j < BOARD_DIM; j++)
+                pthread_rwlock_unlock(&cell_access_controls[i][j]);
+        
+        log_msg("Server: GLOBAL WIPE COMPLETED\n");
+        outgoing.status_code = 1;
+        strcpy(outgoing.data, "WIPED");
+    }
+    else if (incoming->op == OP_ROLLBACK) {
+        log_msg("Server: Client %d initiated ROLLBACK\n", incoming->node_id);
+
+        if (history_count == 0) {
+             outgoing.status_code = 0;
+             strcpy(outgoing.data, "NO_HISTORY");
+             log_msg("Server: Rollback failed (No History)\n");
+        } else {
+            for (int i = 0; i < BOARD_DIM; i++)
+                for (int j = 0; j < BOARD_DIM; j++)
+                    pthread_rwlock_wrlock(&cell_access_controls[i][j]);
+
+            int prev_idx = (history_head - 1 + MAX_HISTORY) % MAX_HISTORY;
+            memcpy(canvas_matrix, history_buffer[prev_idx], sizeof(canvas_matrix));
+            history_head = prev_idx;
+            history_count--;
+
+            for (int i = 0; i < BOARD_DIM; i++)
+                for (int j = 0; j < BOARD_DIM; j++)
+                    pthread_rwlock_unlock(&cell_access_controls[i][j]);
+
+            log_msg("Server: ROLLBACK COMPLETED (Steps left: %d)\n", history_count);
+            outgoing.status_code = 1;
+            strcpy(outgoing.data, "RESTORED");
+        }
+    }
 
     mq_send(reply_channel, (const char*)&outgoing, sizeof(PacketReply), 0);
     mq_close(reply_channel);
@@ -207,7 +307,6 @@ void* worker_routine(void* arg) {
 int main(int arg_count, char* arg_vec[]) {
     (void)arg_count; (void)arg_vec;
 
-    // Initialize infrastructure
     for (int i = 0; i < BOARD_DIM; i++) {
         for (int j = 0; j < BOARD_DIM; j++) {
             pthread_rwlock_init(&cell_access_controls[i][j], NULL);
@@ -215,9 +314,8 @@ int main(int arg_count, char* arg_vec[]) {
         }
     }
 
-    log_msg("Server: Started. Grid initialized.\n");
+    load_matrix_state();
 
-    // Queue Setup
     struct mq_attr q_settings;
     q_settings.mq_curmsgs = 0;
     q_settings.mq_flags = 0;
@@ -255,20 +353,16 @@ int main(int arg_count, char* arg_vec[]) {
             active_connection_count--;
             pthread_create(&worker_th, NULL, worker_routine, new_task);
             pthread_detach(worker_th);
-
-            // Check shutdown condition
             if (server_activity_flag && active_connection_count == 0) {
                 is_active = 0; 
             }
         }
         else {
-            // Standard operation
             pthread_create(&worker_th, NULL, worker_routine, new_task);
             pthread_detach(worker_th);
         }
     }
 
-    // Cleanup
     thread_delay(100);
     save_matrix_state();
     
@@ -282,6 +376,5 @@ int main(int arg_count, char* arg_vec[]) {
         }
         r++;
     }
-
     return 0;
 }

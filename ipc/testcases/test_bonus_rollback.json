@@ -1,0 +1,38 @@
+{
+  "test_name": "Bonus Test: Undo/Rollback",
+  "description": "Writes two versions of data and rolls back to previous states.",
+  "num_clients": 1,
+  "input": [
+    "C0 WRITE 0 0 Version1 50",
+    "C0 WRITE 0 0 Version2 50",
+    "C0 READ 0 0",
+    "C0 SLEEP 200",
+    "C0 ROLLBACK",
+    "C0 READ 0 0",
+    "C0 SLEEP 200",
+    "C0 ROLLBACK",
+    "C0 READ 0 0"
+  ],
+  "expected_output": "",
+  "expected_output_clients": {
+    "0": ""
+  },
+  "expected_logs": {
+    "server": [
+      "Server: Client 0 initiated ROLLBACK",
+      "Server: ROLLBACK COMPLETED",
+      "Server: Client 0 initiated ROLLBACK"
+    ],
+    "clients": {
+      "0": [
+        "Client 0: READ(0,0) SUCCESS - Value: 'Version2'",
+        "Client 0: Requesting ROLLBACK",
+        "Client 0: ROLLBACK RESULT: RESTORED",
+        "Client 0: READ(0,0) SUCCESS - Value: 'Version1'",
+        "Client 0: Requesting ROLLBACK",
+        "Client 0: ROLLBACK RESULT: RESTORED",
+        "Client 0: READ(0,0) SUCCESS - Value: ''"
+      ]
+    }
+  }
+}

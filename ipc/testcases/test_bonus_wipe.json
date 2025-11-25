@@ -1,0 +1,33 @@
+{
+  "test_name": "Bonus Test: Global Wipe",
+  "description": "Writes data, performs a Global Wipe, and verifies data is gone",
+  "num_clients": 1,
+  "input": [
+    "C0 WRITE 0 0 DirtyData 100",
+    "C0 READ 0 0",
+    "C0 SLEEP 200",
+    "C0 WIPE",
+    "C0 SLEEP 1000",
+    "C0 READ 0 0"
+  ],
+  "expected_output": "",
+  "expected_output_clients": {
+    "0": ""
+  },
+  "expected_logs": {
+    "server": [
+      "Server: Client 0 WRITE LOCK(0,0) GRANTED",
+      "Server: Client 0 initiated GLOBAL WIPE",
+      "Server: GLOBAL WIPE COMPLETED"
+    ],
+    "clients": {
+      "0": [
+        "Client 0: WRITE(0,0) COMPLETED",
+        "Client 0: READ(0,0) SUCCESS - Value: 'DirtyData'",
+        "Client 0: Requesting GLOBAL WIPE",
+        "Client 0: WIPE RESULT: WIPED",
+        "Client 0: READ(0,0) SUCCESS - Value: ''"
+      ]
+    }
+  }
+}
